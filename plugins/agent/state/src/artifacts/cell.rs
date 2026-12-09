@@ -154,6 +154,11 @@ fn verify_image(
     if material.record.artifact.mime_type.as_deref() != Some(image.mime_type.as_str()) {
         return Err(invalid("Cell image MIME differs from original artifact"));
     }
+    if material.record.artifact.kind != maka_agent_facts::artifact::ArtifactKind::Image
+        || maka_agent_facts::tool_output::normalize_image_mime(&image.mime_type).is_none()
+    {
+        return Err(invalid("Cell image requires a supported image artifact"));
+    }
     Ok((material, relative_path.clone()))
 }
 
