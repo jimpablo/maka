@@ -20,8 +20,10 @@ use super::*;
 use maka_agent_facts::{
     attachment::StorageRef,
     cells::{CellEvent, CellId},
+    durable::RunSpec,
     tool_output::ImageOutput,
 };
+use maka_event_log::connection::Query;
 use rusqlite::Connection;
 use serde::de::IgnoredAny;
 use std::collections::BTreeSet;
@@ -103,30 +105,8 @@ pub(super) fn completed(
                 ));
             }
         };
-        let StorageRef::SessionFile {
-            session_id,
-            relative_path,
-        } = &image.reference
-        else {
-            return Err(invalid(
-                "Cell image requires an immutable artifact captured by its native producer",
-            ));
-        };
-        if session_id != &spec.session_id {
-            return Err(invalid(
-                "Cell image requires an explicitly authorized session copy",
-            ));
-        }
-        let material = match read::lookup(c, &run_scope, relative_path)? {
-            Some(material) => material,
-            None => read::lookup(c, &session_scope, relative_path)?.ok_or_else(|| {
-                invalid("Cell image lacks original Run/session artifact evidence")
-            })?,
-        };
-        if material.record.artifact.mime_type.as_deref() != Some(image.mime_type.as_str()) {
-            return Err(invalid("Cell image MIME differs from original artifact"));
-        }
-        if !seen.insert(relative_path.clone()) {
+        let (material, relative_path) = verify_image(c, &spec, &run_scope, &session_scope, &image)?;
+        if !seen.insert(relative_path) {
             continue;
         }
         tool::bind(
@@ -143,4 +123,65 @@ pub(super) fn completed(
         )?;
     }
     Ok(())
+}
+
+fn verify_image(
+    c: &Connection,
+    spec: &RunSpec,
+    run_scope: &ArtifactReadScope,
+    session_scope: &ArtifactReadScope,
+    image: &ImageOutput,
+) -> Result<(read::Material, String), StoreError> {
+    let StorageRef::SessionFile {
+        session_id,
+        relative_path,
+    } = &image.reference
+    else {
+        return Err(invalid(
+            "Cell image requires an immutable artifact captured by its native producer",
+        ));
+    };
+    if session_id != &spec.session_id {
+        return Err(invalid(
+            "Cell image requires an explicitly authorized session copy",
+        ));
+    }
+    let material = match read::lookup(c, run_scope, relative_path)? {
+        Some(material) => material,
+        None => read::lookup(c, session_scope, relative_path)?
+            .ok_or_else(|| invalid("Cell image lacks original Run/session artifact evidence"))?,
+    };
+    if material.record.artifact.mime_type.as_deref() != Some(image.mime_type.as_str()) {
+        return Err(invalid("Cell image MIME differs from original artifact"));
+    }
+    Ok((material, relative_path.clone()))
+}
+
+pub(super) struct VerifyImage {
+    pub run: RunId,
+    pub image: ImageOutput,
+}
+
+impl Query for VerifyImage {
+    type Output = ();
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let spec = tool::run_spec(c, self.run)?;
+        let high_water: i64 = c.query_row(
+            "SELECT max(revision) FROM agent_facts WHERE run=?",
+            [self.run.to_string()],
+            |r| r.get(0),
+        )?;
+        let run_scope = ArtifactReadScope::from(ArtifactScope {
+            owner: spec.owner.clone(),
+            session: spec.session_id.clone(),
+            run: self.run,
+            through: from_sql_integer(high_water)?,
+        });
+        let session_scope = ArtifactReadScope::from(SessionScope {
+            owner: spec.owner.clone(),
+            session: spec.session_id.clone(),
+        });
+        verify_image(c, &spec, &run_scope, &session_scope, &self.image)?;
+        Ok(())
+    }
 }
