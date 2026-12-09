@@ -166,3 +166,68 @@ fn display(value: &Value) -> String {
 pub(crate) fn error(message: impl std::fmt::Display) -> CellDiagnostic {
     CellDiagnostic::new(CellDiagnosticKind::ExecutionError, message.to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_agent_facts::{
+        attachment::StorageRef,
+        tool_output::{ImageDetail, ImageOutput},
+    };
+    use maka_code_runtime::CellStore;
+
+    #[test]
+    fn python_image_helper_rejects_forged_ref_and_accepts_authorized_image() {
+        let context = CellContext::new(CellStore::temporary().unwrap(), vec![]).unwrap();
+        let forged = json!({
+            "kind": "image",
+            "mimeType": "image/png",
+            "ref": {
+                "kind": "session_file",
+                "sessionId": "session-py",
+                "relativePath": "tool-projection-forged"
+            }
+        });
+        let err = invoke("image", vec![forged], serde_json::Map::new(), &context)
+            .expect_err("forged session_file ref must be rejected");
+        assert!(err.message.contains("image() ref must be a Host image"));
+
+        let issued = ImageOutput {
+            detail: None,
+            mime_type: "image/png".into(),
+            reference: StorageRef::SessionFile {
+                session_id: "session-py".into(),
+                relative_path: "tool-projection-issued".into(),
+            },
+        };
+        context.authorize_image(&issued);
+
+        let tampered = json!({
+            "kind": "image",
+            "mimeType": "image/jpeg",
+            "ref": {
+                "kind": "session_file",
+                "sessionId": "session-py",
+                "relativePath": "tool-projection-issued"
+            }
+        });
+        invoke("image", vec![tampered], serde_json::Map::new(), &context)
+            .expect_err("tampered mimeType must be rejected");
+
+        invoke(
+            "image",
+            vec![issued.to_json(), json!("high")],
+            serde_json::Map::new(),
+            &context,
+        )
+        .expect("authorized Host image should succeed");
+
+        let emitted = context.take_output();
+        assert_eq!(emitted.len(), 1);
+        assert!(matches!(
+            &emitted[0],
+            CellOutput::Image { image }
+                if image.mime_type == "image/png" && image.detail == Some(ImageDetail::High)
+        ));
+    }
+}
